@@ -9,20 +9,9 @@ if ! lpstat -d >/dev/null 2>&1; then
   exit 0
 fi
 
-INFO=$(osascript -e 'clipboard info' 2>/dev/null)
-DONE=0
-if printf '%s' "$INFO" | grep -qE 'PNGf|TIFF|JPEG|GIFf'; then
-  if osascript -e 'set d to (the clipboard as «class PNGf»)' -e "set f to open for access POSIX file \"$DIR/clip.png\" with write permission" -e 'write d to f' -e 'close access f' >/dev/null 2>&1; then
-    lp -o fit-to-page "$DIR/clip.png" >/dev/null 2>&1 && DONE=1
-  fi
-  if [ "$DONE" -eq 0 ]; then
-    if osascript -e 'set d to (the clipboard as TIFF picture)' -e "set f to open for access POSIX file \"$DIR/clip.tiff\" with write permission" -e 'write d to f' -e 'close access f' >/dev/null 2>&1; then
-      lp -o fit-to-page "$DIR/clip.tiff" >/dev/null 2>&1 && DONE=1
-    fi
-  fi
-fi
-if [ "$DONE" -eq 0 ]; then
-  if osascript - "$DIR/clip.pdf" "$SETTINGS" >/dev/null 2>&1 <<'APPLESCRIPT_EOF'
+# ---------- 排版引擎：文字/富文本 -> 整张纸 PDF ----------
+text_to_pdf() { # $1=输出pdf $2=纯文本 $3=富文本RTF路径
+  osascript - "$1" "$SETTINGS" "$2" "$3" >/dev/null 2>&1 <<'APPLESCRIPT_EOF'
 use framework "Foundation"
 use framework "AppKit"
 use framework "Quartz"
@@ -218,7 +207,237 @@ on run argv
 end run
 
 APPLESCRIPT_EOF
-  then
+}
+
+# ---------- 文档转 RTF（Word/HTML，系统内置解析） ----------
+doc_to_rtf() { # $1=源文件 $2=输出rtf $3=类型 doc|docx|html
+  osascript - "$1" "$2" "$3" >/dev/null 2>&1 <<'CONV_EOF'
+use framework "Foundation"
+use framework "AppKit"
+on run argv
+	set src to item 1 of argv
+	set dst to item 2 of argv
+	set dt to item 3 of argv
+	set d to current application's NSData's dataWithContentsOfFile:src
+	if d is missing value then error "read fail"
+	set type to current application's NSDocFormatTextDocumentType
+	if dt is "docx" then set type to current application's NSOfficeOpenXMLTextDocumentType
+	if dt is "html" then set type to current application's NSHTMLTextDocumentType
+	set opts to current application's NSDictionary's dictionaryWithObject:type forKey:(current application's NSDocumentTypeDocumentAttribute)
+	set a to current application's NSAttributedString's alloc()'s initWithData:d options:opts documentAttributes:(missing value) |error|:(missing value)
+	if a is missing value then error "parse fail"
+	set rtf to a's dataFromRange:{location:0, |length|:(a's |length|())} documentAttributes:(current application's NSDictionary's dictionaryWithObject:(current application's NSRTFTextDocumentType) forKey:(current application's NSDocumentTypeDocumentAttribute)) |error|:(missing value)
+	if rtf is missing value then error "rtf fail"
+	rtf's writeToFile:dst atomically:true
+end run
+CONV_EOF
+}
+
+# ---------- iWork 原生导出 PDF（Keynote/Numbers） ----------
+iwork_export() { # $1=源文件 $2=输出pdf $3=应用名 Keynote|Numbers
+  osascript - "$1" "$2" "$3" >/dev/null 2>&1 <<'IWORK_EOF'
+on run argv
+	set src to item 1 of argv
+	set dst to item 2 of argv
+	set appName to item 3 of argv
+	with timeout of 180 seconds
+		tell application appName
+			set d to open (POSIX file src)
+			delay 2
+			export d to (POSIX file dst) as PDF
+			close d saving no
+		end tell
+	end timeout
+end run
+IWORK_EOF
+  [ -s "$2" ]
+}
+
+# ---------- PPTX/XLSX 文本兜底提取 ----------
+pptx_text() { # $1=pptx
+  python3 - "$1" <<'PPTX_EOF' 2>/dev/null
+import zipfile, re, sys, html
+z = zipfile.ZipFile(sys.argv[1])
+names = [n for n in z.namelist() if re.match(r'ppt/slides/slide\d+\.xml$', n)]
+names.sort(key=lambda n: int(re.search(r'(\d+)\.xml$', n).group(1)))
+out = []
+for i, n in enumerate(names, 1):
+    xml = z.read(n).decode('utf-8', 'ignore')
+    texts = [html.unescape(t) for t in re.findall(r'<a:t>(.*?)</a:t>', xml, re.S)]
+    out.append('—— 幻灯片 %d ——\n%s' % (i, '\n'.join(texts)))
+print('\n\n'.join(out))
+PPTX_EOF
+}
+xlsx_text() { # $1=xlsx
+  python3 - "$1" <<'XLSX_EOF' 2>/dev/null
+import zipfile, re, sys, html
+z = zipfile.ZipFile(sys.argv[1])
+shared = []
+if 'xl/sharedStrings.xml' in z.namelist():
+    sx = z.read('xl/sharedStrings.xml').decode('utf-8', 'ignore')
+    shared = [html.unescape(re.sub(r'<[^>]+>', '', m)) for m in re.findall(r'<si>(.*?)</si>', sx, re.S)]
+wb = z.read('xl/workbook.xml').decode('utf-8', 'ignore')
+sheets = re.findall(r'<sheet[^>]*name="([^"]*)"[^>]*r:id="([^"]*)"', wb)
+rels = z.read('xl/_rels/workbook.xml.rels').decode('utf-8', 'ignore')
+relmap = dict(re.findall(r'Id="([^"]*)"[^>]*Target="([^"]*)"', rels))
+out = []
+for name, rid in sheets:
+    target = relmap.get(rid, '')
+    path = 'xl/' + target.lstrip('/') if not target.startswith('xl/') else target
+    if path not in z.namelist():
+        continue
+    xml = z.read(path).decode('utf-8', 'ignore')
+    lines = ['—— 工作表：%s ——' % html.unescape(name)]
+    for row in re.findall(r'<row[^>]*>(.*?)</row>', xml, re.S):
+        cells = []
+        for m in re.finditer(r'<c([^>]*)>(.*?)</c>', row, re.S):
+            attrs, body = m.group(1), m.group(2)
+            v = re.search(r'<v>(.*?)</v>', body, re.S)
+            t = re.search(r'<t[^>]*>(.*?)</t>', body, re.S)
+            if 't="s"' in attrs and v:
+                cells.append(shared[int(v.group(1))] if int(v.group(1)) < len(shared) else '')
+            elif t:
+                cells.append(html.unescape(t.group(1)))
+            elif v:
+                cells.append(html.unescape(v.group(1)))
+            else:
+                cells.append('')
+        lines.append('\t'.join(cells))
+    out.append('\n'.join(lines))
+print('\n\n'.join(out))
+XLSX_EOF
+}
+
+# ---------- LibreOffice 无头转换（若已安装） ----------
+soffice_pdf() { # $1=源文件 $2=输出pdf
+  local SO="" c base
+  for c in /Applications/LibreOffice.app/Contents/MacOS/soffice /opt/homebrew/bin/soffice /usr/local/bin/soffice; do
+    [ -x "$c" ] && SO="$c" && break
+  done
+  [ -n "$SO" ] || return 1
+  "$SO" --headless --convert-to pdf --outdir "$DIR" "$1" >/dev/null 2>&1
+  base="${1##*/}"; base="${base%.*}"
+  [ -s "$DIR/$base.pdf" ] && mv "$DIR/$base.pdf" "$2"
+}
+
+# ---------- 单文件分发打印 ----------
+print_file() { # $1=文件路径
+  local F="$1" EXT
+  EXT=$(printf '%s' "${F##*.}" | tr '[:upper:]' '[:lower:]')
+  case "$EXT" in
+    pdf|ps|eps)
+      lp -o fit-to-page "$F" >/dev/null 2>&1 ;;
+    png|jpg|jpeg|tif|tiff|gif|bmp)
+      lp -o fit-to-page "$F" >/dev/null 2>&1 ;;
+    heic|heif|webp|avif)
+      sips -s format png "$F" --out "$DIR/conv.png" >/dev/null 2>&1 && lp -o fit-to-page "$DIR/conv.png" >/dev/null 2>&1 ;;
+    txt|md|markdown|log|csv|tsv|json|xml|yaml|yml|ini|cfg|conf|sh|zsh|bash|py|js|ts|swift|c|h|cpp|java|go|rs|rb|php|sql|srt|vtt)
+      text_to_pdf "$DIR/file.pdf" "$(cat "$F")" "" && [ -s "$DIR/file.pdf" ] && lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1 ;;
+    html|htm)
+      python3 - "$F" "$DIR/file.html" <<'HTMLFIX_EOF' >/dev/null 2>&1
+import sys, pathlib
+src = pathlib.Path(sys.argv[1]).read_bytes()
+try:
+    txt = src.decode('utf-8')
+    utf8 = True
+except UnicodeDecodeError:
+    utf8 = False
+if utf8 and b'charset' not in src[:2048].lower():
+    pathlib.Path(sys.argv[2]).write_text('<meta charset="utf-8">\n' + txt, encoding='utf-8')
+else:
+    pathlib.Path(sys.argv[2]).write_bytes(src)
+HTMLFIX_EOF
+      textutil -convert rtf "$DIR/file.html" -output "$DIR/file.rtf" >/dev/null 2>&1 && text_to_pdf "$DIR/file.pdf" "" "$DIR/file.rtf" && [ -s "$DIR/file.pdf" ] && lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1 ;;
+    rtf)
+      text_to_pdf "$DIR/file.pdf" "" "$F" && [ -s "$DIR/file.pdf" ] && lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1 ;;
+    rtfd)
+      textutil -convert rtf "$F" -output "$DIR/file.rtf" >/dev/null 2>&1 && text_to_pdf "$DIR/file.pdf" "" "$DIR/file.rtf" && [ -s "$DIR/file.pdf" ] && lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1 ;;
+    doc|docx)
+      doc_to_rtf "$F" "$DIR/file.rtf" "$EXT" && text_to_pdf "$DIR/file.pdf" "" "$DIR/file.rtf" && [ -s "$DIR/file.pdf" ] && lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1 ;;
+    ppt|pptx)
+      if iwork_export "$F" "$DIR/file.pdf" "Keynote"; then
+        lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1
+      elif soffice_pdf "$F" "$DIR/file.pdf"; then
+        lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1
+      else
+        local T; T=$(pptx_text "$F")
+        [ -n "$T" ] && text_to_pdf "$DIR/file.pdf" "$T" "" && [ -s "$DIR/file.pdf" ] && lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1
+      fi ;;
+    xls|xlsx)
+      if iwork_export "$F" "$DIR/file.pdf" "Numbers"; then
+        lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1
+      elif soffice_pdf "$F" "$DIR/file.pdf"; then
+        lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1
+      else
+        local T; T=$(xlsx_text "$F")
+        [ -n "$T" ] && text_to_pdf "$DIR/file.pdf" "$T" "" && [ -s "$DIR/file.pdf" ] && lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1
+      fi ;;
+    keynote)
+      { iwork_export "$F" "$DIR/file.pdf" "Keynote" || soffice_pdf "$F" "$DIR/file.pdf"; } && lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1 ;;
+    numbers)
+      { iwork_export "$F" "$DIR/file.pdf" "Numbers" || soffice_pdf "$F" "$DIR/file.pdf"; } && lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1 ;;
+    pages)
+      soffice_pdf "$F" "$DIR/file.pdf" && lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1 ;;
+    *)
+      lp -o fit-to-page "$F" >/dev/null 2>&1 ;;
+  esac
+}
+
+# ---------- 剪贴板文件（Finder 中复制文件）优先 ----------
+FILES=$(osascript 2>/dev/null <<'FILELIST_EOF'
+use framework "Foundation"
+use framework "AppKit"
+set pb to current application's NSPasteboard's generalPasteboard()
+set opts to current application's NSDictionary's dictionaryWithObject:(current application's NSNumber's numberWithBool:true) forKey:(current application's NSPasteboardURLReadingFileURLsOnlyKey)
+set urls to pb's readObjectsForClasses:{current application's NSURL} options:opts
+if urls is missing value then return ""
+set out to {}
+repeat with u in urls
+	try
+		if (u's isFileURL()) as boolean then set end of out to (u's |path|()) as text
+	end try
+end repeat
+set AppleScript's text item delimiters to linefeed
+return out as text
+FILELIST_EOF
+)
+if [ -n "$FILES" ]; then
+  OKC=0; FAILLIST=""
+  while IFS= read -r F; do
+    [ -n "$F" ] || continue
+    if [ -f "$F" ] && print_file "$F"; then
+      OKC=$((OKC+1))
+    else
+      FAILLIST="$FAILLIST $(basename "$F")"
+    fi
+  done <<< "$FILES"
+  if [ "$OKC" -gt 0 ] && [ -z "$FAILLIST" ]; then
+    notify "已发送 $OKC 个文件到默认打印机"
+  elif [ "$OKC" -gt 0 ]; then
+    notify "已打印 $OKC 个文件；不支持:$FAILLIST"
+  else
+    notify "无法打印:$FAILLIST（格式不支持或文件不存在）"
+  fi
+  exit 0
+fi
+
+# ---------- 剪贴板图片 ----------
+INFO=$(osascript -e 'clipboard info' 2>/dev/null)
+DONE=0
+if printf '%s' "$INFO" | grep -qE 'PNGf|TIFF|JPEG|GIFf'; then
+  if osascript -e 'set d to (the clipboard as «class PNGf»)' -e "set f to open for access POSIX file \"$DIR/clip.png\" with write permission" -e 'write d to f' -e 'close access f' >/dev/null 2>&1; then
+    lp -o fit-to-page "$DIR/clip.png" >/dev/null 2>&1 && DONE=1
+  fi
+  if [ "$DONE" -eq 0 ]; then
+    if osascript -e 'set d to (the clipboard as TIFF picture)' -e "set f to open for access POSIX file \"$DIR/clip.tiff\" with write permission" -e 'write d to f' -e 'close access f' >/dev/null 2>&1; then
+      lp -o fit-to-page "$DIR/clip.tiff" >/dev/null 2>&1 && DONE=1
+    fi
+  fi
+fi
+
+# ---------- 剪贴板文字 ----------
+if [ "$DONE" -eq 0 ]; then
+  if text_to_pdf "$DIR/clip.pdf" "" ""; then
     if [ -s "$DIR/clip.pdf" ]; then
       lp -o fit-to-page "$DIR/clip.pdf" >/dev/null 2>&1 && DONE=1
     fi

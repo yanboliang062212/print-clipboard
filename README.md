@@ -1,12 +1,13 @@
 # PrintClipboard — 一键打印剪贴板
 
-在 macOS 上，复制任何**文字或图片**后，按下 **⌃⌥⌘P（Control + Option + Command + P）**，内容就会自动发送到默认打印机打印。
+在 macOS 上，复制任何**文字、图片或文件**（Word / PPT / Excel / PDF / TXT 等）后，按下 **⌃⌥⌘P（Control + Option + Command + P）**，内容就会自动发送到默认打印机打印。
 
 无需安装任何第三方软件，基于 macOS 原生 Services 机制实现。
 
 ## 功能
 
 - **全局快捷键** ⌃⌥⌘P，在任意 App 中复制后一键打印
+- **文件一键打印**：在 Finder 中复制文件（可多选）后按快捷键，按格式自动转换打印：PDF/图片直印，Word/HTML/RTF/TXT/Markdown/CSV/代码等走排版引擎，PPT/Excel 经 Keynote/Numbers 原生导出 PDF（无授权或失败时自动降级为按页提取文字打印）
 - **内置排版工具**：按快捷键弹出排版设置窗口，可调字号、行距、段间距、页边距、对齐方式、纸张；支持首行缩进 2 字符、页码、首行自动作标题（加粗居中放大）
 - **保留原文格式**：剪贴板含富文本（RTF，如从网页、备忘录、Word 复制）时保留加粗、斜体、颜色等格式；字号统一为设置值（避免网页小字打印出来过小），段落套用排版设置
 - **真实页边距**：PDF 页面即整张纸（A4 / Letter），边距画在页面内，打印不会贴边或被裁切；打印命令附加 fit-to-page 双重保险
@@ -42,13 +43,37 @@ python3 install.py
 
 ## 使用
 
-1. 在任意应用中复制文字或图片（⌘C）
+1. 在任意应用中复制文字或图片（⌘C），或在 Finder 中选中文件复制（⌘C，可多选）
 2. 按 **⌃⌥⌘P**，弹出「打印排版设置」窗口
 3. 按需调整排版选项，点「打印」（回车快捷确认）
 4. 收到「已发送到默认打印机」通知，到打印机取件即可
 
 > 勾选「以后按快捷键直接打印，不再弹出此窗口」后，快捷键将按保存的设置直接打印，恢复一键体验。
 > 想改设置时，点菜单栏的打印机图标 →「排版设置…」即可重新打开窗口。
+
+### 打印剪贴板文件
+
+在 Finder 里复制文件后按快捷键，脚本按扩展名自动选择打印路径（优先级：文件 > 图片 > 文字）：
+
+| 格式 | 打印路径 |
+| --- | --- |
+| PDF / PS / EPS | 直接打印 |
+| PNG / JPG / TIFF / GIF / BMP | 直接打印，自动适配纸张 |
+| HEIC / HEIF / WebP / AVIF | sips 转 PNG 后打印 |
+| TXT / MD / CSV / TSV / JSON / XML / YAML / 日志 / 常见代码文件 | 读入内容走排版引擎（套用全部排版设置） |
+| HTML / HTM | textutil 转 RTF 后走排版引擎（自动补 UTF-8 声明防乱码） |
+| RTF / RTFD | 走排版引擎富文本路径 |
+| DOC / DOCX | 系统内置 NSAttributedString 解析转 RTF 后走排版引擎（无需安装 Office） |
+| PPT / PPTX | Keynote 原生导出 PDF → 打印；失败则 LibreOffice（若安装）→ 再失败按幻灯片提取文字打印 |
+| XLS / XLSX | Numbers 原生导出 PDF → 打印；失败则 LibreOffice（若安装）→ 再失败按工作表提取表格文字打印 |
+| Keynote / Numbers | 对应 iWork 应用原生导出 PDF → 打印 |
+| Pages | 需安装 LibreOffice 转换；否则提示不支持 |
+| 其他 | 尝试直接交给 CUPS 打印，失败则通知提示 |
+
+多文件会逐个打印，通知汇总成功数量与失败清单。
+
+> **授权提示**：首次打印 PPT/Excel 时 macOS 会询问「是否允许 PrintClipboard 控制 Keynote/Numbers」，点允许才能走原生导出（保留版式与图表）；点拒绝则自动降级为文字提取打印，功能不中断。
+> **保真度说明**：Word 走系统内置解析，保留文字、加粗、字号、段落；复杂表格/嵌入图片会简化。需要完全保真时建议用 WPS/Office 打开后打印，或安装 LibreOffice 后由本工具自动转换。
 
 ### 排版选项
 
@@ -72,12 +97,13 @@ python3 install.py
 ```
 ⌃⌥⌘P → macOS Services 通道 → PrintClipboard.app
         → print_clipboard.zsh
+            ├─ 剪贴板含文件 URL → 按扩展名分发（直印 / 转 PDF / 排版引擎）→ lp
             ├─ 剪贴板含图片 → 导出 PNG/TIFF → lp 打印
             └─ 剪贴板为文字 → AppleScriptObjC 分页排版 → PDF → lp 打印
 ```
 
 - 服务 App 是一个约 30 行的 Swift 程序，通过 `NSApp.servicesProvider` 注册服务入口
-- 文字排版用 `NSLayoutManager` 按 A4 内容区（499×746 pt）逐页切分，`NSTextView` 渲染为 PDF 后合并
+- 文字排版用 `NSLayoutManager` 按纸张内容区逐页切分，`NSTextView` 以整张纸尺寸渲染 PDF（边距内嵌）后合并
 
 ## 自定义
 
@@ -102,6 +128,12 @@ zsh uninstall.zsh
 
 **打印中文乱码？**
 不会出现——文字走 PDF 渲染路径，使用系统苹方字体。若仍异常，请确认系统语言包完整。
+
+**打印 PPT/Excel 时弹出「控制 Keynote/Numbers」授权？**
+点允许即可走原生导出（版式最完整）。拒绝也不影响使用：自动降级为按幻灯片/工作表提取文字排版打印。
+
+**Word 打印出来表格/图片没了？**
+系统内置解析只保留文字与基本格式。要完全保真：安装 LibreOffice（本工具会自动优先用它转换），或用 WPS/Office 打开后打印。
 
 ## 文件结构
 
