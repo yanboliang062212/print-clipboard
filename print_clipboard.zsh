@@ -9,9 +9,84 @@ if ! lpstat -d >/dev/null 2>&1; then
   exit 0
 fi
 
+# ---------- AI 整理（本地 Ollama，全程离线不外传） ----------
+AI_ON=0; AI_MODEL="gpt-oss:20b"; AI_STYLE="format"
+if [ -n "$SETTINGS" ] && [ -f "$SETTINGS" ]; then
+  AICFG=$(python3 - "$SETTINGS" <<'AICFG_EOF' 2>/dev/null
+import json, sys, shlex
+try:
+    s = json.load(open(sys.argv[1]))
+except Exception:
+    s = {}
+print('AI_ON=%d' % (1 if s.get('ai') else 0))
+print('AI_MODEL=%s' % shlex.quote(str(s.get('aiModel', 'gpt-oss:20b'))))
+print('AI_STYLE=%s' % shlex.quote(str(s.get('aiStyle', 'format'))))
+AICFG_EOF
+)
+  [ -n "$AICFG" ] && eval "$AICFG"
+fi
+
+ai_format() { # $1=输入文本文件 $2=输出文本文件；成功返回 0
+  python3 - "$1" "$2" "$AI_MODEL" "$AI_STYLE" <<'AI_EOF'
+import json, sys, urllib.request
+
+inp, outp, model, style = sys.argv[1:5]
+try:
+    text = open(inp, encoding='utf-8', errors='ignore').read().strip()
+except Exception:
+    sys.exit(1)
+if not text or len(text) > 15000:
+    sys.exit(1)
+
+PROMPTS = {
+    'format': '你是中文排版助手。把用户给的原始文字整理成适合打印的规范文本：修正错别字和标点，合理分段，必要时添加小标题，标题下直接接原文内容，不要重复。严格保留原文的全部信息与含义，不得增删内容、不得改写观点。只输出整理后的正文，不要任何解释、前言或结语。',
+    'polish': '你是中文文字编辑。润色用户给的文字：修正错别字、语病和标点，优化语句通顺度，保持原意与信息完整，合理分段。不得增删信息。只输出润色后的正文，不要任何解释、前言或结语。',
+    'minutes': '你是会议纪要助手。把用户给的原始记录整理成规范的会议纪要：包含会议主题、讨论要点、决议事项、待办事项（如有）。只输出纪要正文，不要任何解释或结语。',
+    'typo': '你是校对助手。只修正用户文字中的错别字、标点错误和明显语病，不改变句子结构，不增删任何内容，不添加标题。只输出校对后的正文，不要任何解释。',
+}
+sys_prompt = PROMPTS.get(style, PROMPTS['format'])
+
+payload = {
+    'model': model,
+    'stream': False,
+    'messages': [
+        {'role': 'system', 'content': sys_prompt},
+        {'role': 'user', 'content': text},
+    ],
+}
+if model.startswith('gpt-oss'):
+    payload['reasoning_effort'] = 'low'
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+req = urllib.request.Request(
+    'http://127.0.0.1:11434/api/chat',
+    data=json.dumps(payload).encode('utf-8'),
+    headers={'Content-Type': 'application/json'},
+)
+try:
+    with opener.open(req, timeout=300) as r:
+        data = json.loads(r.read().decode('utf-8'))
+except Exception:
+    sys.exit(2)
+
+content = ((data.get('message') or {}).get('content') or '').strip()
+# 去掉模型偶尔包裹的 Markdown 代码围栏
+if content.startswith('```'):
+    lines = content.split('\n')
+    lines = lines[1:]
+    if lines and lines[-1].strip() == '```':
+        lines = lines[:-1]
+    content = '\n'.join(lines).strip()
+if not content:
+    sys.exit(3)
+
+open(outp, 'w', encoding='utf-8').write(content)
+AI_EOF
+}
+
 # ---------- 排版引擎：文字/富文本 -> 整张纸 PDF ----------
-text_to_pdf() { # $1=输出pdf $2=纯文本 $3=富文本RTF路径
-  osascript - "$1" "$SETTINGS" "$2" "$3" >/dev/null 2>&1 <<'APPLESCRIPT_EOF'
+text_to_pdf() { # $1=输出pdf $2=纯文本 $3=富文本RTF路径 $4=可选 noRich（强制纯文本）
+  osascript - "$1" "$SETTINGS" "$2" "$3" "${4:-}" >/dev/null 2>&1 <<'APPLESCRIPT_EOF'
 use framework "Foundation"
 use framework "AppKit"
 use framework "Quartz"
@@ -26,6 +101,10 @@ on run argv
 	if (count of argv) > 1 then set settingsPath to item 2 of argv
 	if (count of argv) > 2 then set textOverride to item 3 of argv
 	if (count of argv) > 3 then set richOverride to item 4 of argv
+	set forcePlain to false
+	if (count of argv) > 4 then
+		if (item 5 of argv) is "noRich" then set forcePlain to true
+	end if
 
 	-- 默认排版设置
 	set fontSize to 12.0
@@ -57,6 +136,8 @@ on run argv
 			end if
 		end if
 	end if
+
+	if forcePlain then set useRich to false
 
 	-- 纸张与内容区
 	if paperName is "letter" then
@@ -332,7 +413,17 @@ print_file() { # $1=文件路径
     heic|heif|webp|avif)
       sips -s format png "$F" --out "$DIR/conv.png" >/dev/null 2>&1 && lp -o fit-to-page "$DIR/conv.png" >/dev/null 2>&1 ;;
     txt|md|markdown|log|csv|tsv|json|xml|yaml|yml|ini|cfg|conf|sh|zsh|bash|py|js|ts|swift|c|h|cpp|java|go|rs|rb|php|sql|srt|vtt)
-      text_to_pdf "$DIR/file.pdf" "$(cat "$F")" "" && [ -s "$DIR/file.pdf" ] && lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1 ;;
+      if [ "$AI_ON" -eq 1 ]; then
+        notify "AI 正在整理 $(basename "$F")…"
+        if ai_format "$F" "$DIR/ai_out.txt"; then
+          text_to_pdf "$DIR/file.pdf" "$(cat "$DIR/ai_out.txt")" "" "noRich"
+        else
+          text_to_pdf "$DIR/file.pdf" "$(cat "$F")" ""
+        fi
+      else
+        text_to_pdf "$DIR/file.pdf" "$(cat "$F")" ""
+      fi
+      [ -s "$DIR/file.pdf" ] && lp -o fit-to-page "$DIR/file.pdf" >/dev/null 2>&1 ;;
     html|htm)
       python3 - "$F" "$DIR/file.html" <<'HTMLFIX_EOF' >/dev/null 2>&1
 import sys, pathlib
@@ -435,16 +526,37 @@ if printf '%s' "$INFO" | grep -qE 'PNGf|TIFF|JPEG|GIFf'; then
   fi
 fi
 
-# ---------- 剪贴板文字 ----------
+# ---------- 剪贴板文字（可选 AI 整理） ----------
+AI_USED=0
 if [ "$DONE" -eq 0 ]; then
-  if text_to_pdf "$DIR/clip.pdf" "" ""; then
-    if [ -s "$DIR/clip.pdf" ]; then
-      lp -o fit-to-page "$DIR/clip.pdf" >/dev/null 2>&1 && DONE=1
+  if [ "$AI_ON" -eq 1 ]; then
+    PLAIN=$(osascript -e 'the clipboard as text' 2>/dev/null)
+    if [ -n "$PLAIN" ]; then
+      notify "AI 正在整理文本，请稍候…"
+      printf '%s' "$PLAIN" > "$DIR/ai_in.txt"
+      if ai_format "$DIR/ai_in.txt" "$DIR/ai_out.txt"; then
+        text_to_pdf "$DIR/clip.pdf" "$(cat "$DIR/ai_out.txt")" "" "noRich"
+        AI_USED=1
+      else
+        notify "AI 整理失败，已按原文打印"
+        text_to_pdf "$DIR/clip.pdf" "" ""
+      fi
+    else
+      text_to_pdf "$DIR/clip.pdf" "" ""
     fi
+  else
+    text_to_pdf "$DIR/clip.pdf" "" ""
+  fi
+  if [ -s "$DIR/clip.pdf" ]; then
+    lp -o fit-to-page "$DIR/clip.pdf" >/dev/null 2>&1 && DONE=1
   fi
 fi
 if [ "$DONE" -eq 1 ]; then
-  notify "已发送到默认打印机"
+  if [ "$AI_USED" -eq 1 ]; then
+    notify "已发送到默认打印机（AI 已整理）"
+  else
+    notify "已发送到默认打印机"
+  fi
 else
   notify "剪贴板中没有可打印的文字或图片"
 fi

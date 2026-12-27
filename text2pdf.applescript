@@ -12,6 +12,10 @@ on run argv
 	if (count of argv) > 1 then set settingsPath to item 2 of argv
 	if (count of argv) > 2 then set textOverride to item 3 of argv
 	if (count of argv) > 3 then set richOverride to item 4 of argv
+	set forcePlain to false
+	if (count of argv) > 4 then
+		if (item 5 of argv) is "noRich" then set forcePlain to true
+	end if
 
 	-- 默认排版设置
 	set fontSize to 12.0
@@ -43,6 +47,8 @@ on run argv
 			end if
 		end if
 	end if
+
+	if forcePlain then set useRich to false
 
 	-- 纸张与内容区
 	if paperName is "letter" then

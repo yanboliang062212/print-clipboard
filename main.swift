@@ -26,11 +26,14 @@ let paraSpacings: [Int] = [0, 4, 8, 12, 16]
 let margins: [Int] = [24, 48, 72]
 let aligns: [String] = ["justify", "left", "center"]
 let papers: [String] = ["a4", "letter"]
+let aiStyles: [String] = ["format", "polish", "minutes", "typo"]
+let aiStyleTitles: [String] = ["整理排版（加小标题/分段）", "精修润色（语句更通顺）", "会议纪要", "仅纠错与标点"]
 
 func defaultSettings() -> [String: Any] {
     return ["fontSize": 12, "lineMult": 1.5, "paraSpacing": 8, "margin": 48,
             "align": "justify", "indent": false, "pageNum": true,
-            "title": false, "paper": "a4", "rich": true]
+            "title": false, "paper": "a4", "rich": true,
+            "ai": false, "aiModel": "gpt-oss:20b", "aiStyle": "format"]
 }
 
 func loadSettings() -> [String: Any] {
@@ -72,9 +75,13 @@ final class SettingsWindowController: NSWindowController {
     private var titleCheck: NSButton!
     private var richCheck: NSButton!
     private var directCheck: NSButton!
+    private var aiCheck: NSButton!
+    private var aiModelPopup: NSPopUpButton!
+    private var aiStylePopup: NSPopUpButton!
+    private var aiStatusLabel: NSTextField!
 
     convenience init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 460),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 534),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "打印排版设置"
         window.center()
@@ -86,11 +93,11 @@ final class SettingsWindowController: NSWindowController {
         NSTextField(labelWithString: text)
     }
 
-    private func popup(_ titles: [String]) -> NSPopUpButton {
+    private func popup(_ titles: [String], width: CGFloat = 180) -> NSPopUpButton {
         let p = NSPopUpButton(frame: .zero, pullsDown: false)
         p.addItems(withTitles: titles)
         p.translatesAutoresizingMaskIntoConstraints = false
-        p.widthAnchor.constraint(equalToConstant: 180).isActive = true
+        p.widthAnchor.constraint(equalToConstant: width).isActive = true
         return p
     }
 
@@ -102,12 +109,20 @@ final class SettingsWindowController: NSWindowController {
         marginPopup = popup(["窄 (24 pt)", "标准 (48 pt)", "宽 (72 pt)"])
         alignPopup = popup(["两端对齐", "左对齐", "居中"])
         paperPopup = popup(["A4", "Letter"])
+        aiModelPopup = popup(["gpt-oss:20b", "qwen3-vl:8b"])
+        aiStylePopup = popup(aiStyleTitles, width: 240)
 
         indentCheck = NSButton(checkboxWithTitle: "首行缩进 2 字符", target: nil, action: nil)
         pageNumCheck = NSButton(checkboxWithTitle: "显示页码", target: nil, action: nil)
         titleCheck = NSButton(checkboxWithTitle: "首行作为标题（加粗居中放大）", target: nil, action: nil)
         richCheck = NSButton(checkboxWithTitle: "保留原文格式（剪贴板含富文本时）", target: nil, action: nil)
         directCheck = NSButton(checkboxWithTitle: "以后按快捷键直接打印，不再弹出此窗口", target: nil, action: nil)
+        aiCheck = NSButton(checkboxWithTitle: "AI 先整理文本再打印（本地 Ollama，离线不外传）",
+                           target: self, action: #selector(aiToggled))
+        aiStatusLabel = label("正在检测 Ollama…")
+        aiStatusLabel.font = NSFont.systemFont(ofSize: 11)
+        aiStatusLabel.textColor = .secondaryLabelColor
+        aiStatusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let rows: [[NSView]] = [
             [label("字号"), fontSizePopup],
@@ -116,6 +131,8 @@ final class SettingsWindowController: NSWindowController {
             [label("页边距"), marginPopup],
             [label("对齐"), alignPopup],
             [label("纸张"), paperPopup],
+            [label("AI 模型"), aiModelPopup],
+            [label("AI 风格"), aiStylePopup],
         ]
         let grid = NSGridView(views: rows)
         grid.translatesAutoresizingMaskIntoConstraints = false
@@ -124,7 +141,7 @@ final class SettingsWindowController: NSWindowController {
         grid.columnSpacing = 12
         grid.setContentHuggingPriority(.required, for: .vertical)
 
-        let checks = NSStackView(views: [indentCheck, pageNumCheck, titleCheck, richCheck])
+        let checks = NSStackView(views: [aiCheck, aiStatusLabel, indentCheck, pageNumCheck, titleCheck, richCheck])
         checks.orientation = .vertical
         checks.alignment = .leading
         checks.spacing = 8
@@ -141,11 +158,14 @@ final class SettingsWindowController: NSWindowController {
         buttons.spacing = 12
         buttons.translatesAutoresizingMaskIntoConstraints = false
 
-        let hint = label("设置会自动保存；勾选最后一项后，快捷键将按当前设置直接打印。")
+        let hint = label("设置会自动保存；勾选「以后直接打印」后快捷键不再弹窗。AI 整理约需 10–60 秒，完成后自动打印；失败则按原文打印。")
         hint.font = NSFont.systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
-        hint.maximumNumberOfLines = 2
-        hint.preferredMaxLayoutWidth = 370
+        hint.maximumNumberOfLines = 3
+        hint.lineBreakMode = .byWordWrapping
+        hint.cell?.wraps = true
+        hint.preferredMaxLayoutWidth = 390
+        hint.widthAnchor.constraint(equalToConstant: 390).isActive = true
         hint.translatesAutoresizingMaskIntoConstraints = false
 
         let spacer = NSView()
@@ -187,6 +207,60 @@ final class SettingsWindowController: NSWindowController {
         titleCheck.state = boolValue(s["title"], false) ? .on : .off
         richCheck.state = boolValue(s["rich"], true) ? .on : .off
         directCheck.state = UserDefaults.standard.bool(forKey: kDirectKey) ? .on : .off
+        aiCheck.state = boolValue(s["ai"], false) ? .on : .off
+        let savedModel = stringValue(s["aiModel"], "gpt-oss:20b")
+        if !aiModelPopup.itemTitles.contains(savedModel) { aiModelPopup.addItem(withTitle: savedModel) }
+        aiModelPopup.selectItem(withTitle: savedModel)
+        aiStylePopup.selectItem(at: max(0, aiStyles.firstIndex(of: stringValue(s["aiStyle"], "format")) ?? 0))
+        aiToggled()
+        fetchOllamaModels()
+    }
+
+    @objc private func aiToggled() {
+        let on = aiCheck.state == .on
+        aiModelPopup.isEnabled = on
+        aiStylePopup.isEnabled = on
+    }
+
+    private func setAIStatus(_ text: String, ok: Bool) {
+        aiStatusLabel.stringValue = text
+        aiStatusLabel.textColor = ok ? .secondaryLabelColor : .systemOrange
+    }
+
+    // 读取本机 Ollama 已安装模型列表（127.0.0.1:11434）
+    private func fetchOllamaModels() {
+        guard let url = URL(string: "http://127.0.0.1:11434/api/tags") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: cfg)
+        session.dataTask(with: req) { [weak self] data, _, err in
+            var names: [String] = []
+            if err == nil, let data = data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let models = obj["models"] as? [[String: Any]] {
+                names = models.compactMap { $0["name"] as? String }
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if names.isEmpty {
+                    self.setAIStatus("未检测到 Ollama 服务（请先启动 Ollama）", ok: false)
+                } else {
+                    self.applyModels(names)
+                }
+            }
+        }.resume()
+    }
+
+    private func applyModels(_ names: [String]) {
+        let saved = aiModelPopup.titleOfSelectedItem ?? "gpt-oss:20b"
+        var list = names
+        if !list.contains(saved) { list.insert(saved, at: 0) }
+        aiModelPopup.removeAllItems()
+        aiModelPopup.addItems(withTitles: list)
+        aiModelPopup.selectItem(withTitle: saved)
+        setAIStatus("已连接 Ollama · \(names.count) 个模型可用", ok: true)
     }
 
     private func currentSettings() -> [String: Any] {
@@ -201,6 +275,9 @@ final class SettingsWindowController: NSWindowController {
             "pageNum": pageNumCheck.state == .on,
             "title": titleCheck.state == .on,
             "rich": richCheck.state == .on,
+            "ai": aiCheck.state == .on,
+            "aiModel": aiModelPopup.titleOfSelectedItem ?? "gpt-oss:20b",
+            "aiStyle": aiStyles[max(0, aiStylePopup.indexOfSelectedItem)],
         ]
     }
 

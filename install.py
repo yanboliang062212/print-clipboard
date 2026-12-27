@@ -30,7 +30,7 @@ if APP.exists():
 
 # 1. 编译 Swift
 run(["swiftc", "-O", "-o", str(CONT / "MacOS" / "PrintClipboard"),
-     str(HERE / "main.swift"), "-framework", "Cocoa"])
+     str(HERE / "main.swift"), "-framework", "Cocoa", "-framework", "ServiceManagement"])
 
 # 2. 打印脚本
 shutil.copy(HERE / "print_clipboard.zsh", CONT / "Resources" / "print_clipboard.zsh")
