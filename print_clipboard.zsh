@@ -13,11 +13,11 @@ INFO=$(osascript -e 'clipboard info' 2>/dev/null)
 DONE=0
 if printf '%s' "$INFO" | grep -qE 'PNGf|TIFF|JPEG|GIFf'; then
   if osascript -e 'set d to (the clipboard as «class PNGf»)' -e "set f to open for access POSIX file \"$DIR/clip.png\" with write permission" -e 'write d to f' -e 'close access f' >/dev/null 2>&1; then
-    lp "$DIR/clip.png" >/dev/null 2>&1 && DONE=1
+    lp -o fit-to-page "$DIR/clip.png" >/dev/null 2>&1 && DONE=1
   fi
   if [ "$DONE" -eq 0 ]; then
     if osascript -e 'set d to (the clipboard as TIFF picture)' -e "set f to open for access POSIX file \"$DIR/clip.tiff\" with write permission" -e 'write d to f' -e 'close access f' >/dev/null 2>&1; then
-      lp "$DIR/clip.tiff" >/dev/null 2>&1 && DONE=1
+      lp -o fit-to-page "$DIR/clip.tiff" >/dev/null 2>&1 && DONE=1
     fi
   fi
 fi
@@ -81,6 +81,20 @@ on run argv
 	set pageH to paperH - margin * 2.0
 	set footerH to 0.0
 	if usePageNum then set footerH to 30.0
+	set contentH to pageH - footerH
+
+	-- 段落样式（纯文本与富文本共用）
+	set ps to current application's NSMutableParagraphStyle's alloc()'s init()
+	ps's setLineSpacing:(fontSize * (lineMult - 1.0))
+	ps's setParagraphSpacing:paraSpacing
+	if alignName is "center" then
+		ps's setAlignment:1
+	else if alignName is "left" then
+		ps's setAlignment:0
+	else
+		ps's setAlignment:3
+	end if
+	if useIndent then ps's setFirstLineHeadIndent:(fontSize * 2.0)
 
 	-- 富文本优先（保留原文格式）
 	set attrStr to missing value
@@ -105,6 +119,26 @@ on run argv
 		end if
 	end if
 
+	-- 富文本：保留加粗/斜体/颜色，但字号统一为设置值、段落套用排版设置
+	if attrStr is not missing value then
+		set m to attrStr's mutableCopy()
+		set fm to current application's NSFontManager's sharedFontManager()
+		set loc to 0
+		set total to m's |length|()
+		repeat while loc < total
+			set res to m's attribute:(current application's NSFontAttributeName) atIndex:loc effectiveRange:(reference)
+			set f to item 1 of res
+			set r to item 2 of res
+			if f is not missing value then
+				set nf to fm's convertFont:f toSize:fontSize
+				if nf is not missing value then m's addAttribute:(current application's NSFontAttributeName) value:nf range:r
+			end if
+			set loc to (location of r) + (|length| of r)
+		end repeat
+		m's addAttribute:(current application's NSParagraphStyleAttributeName) value:ps range:{location:0, |length|:total}
+		set attrStr to m
+	end if
+
 	-- 纯文本：按设置排版
 	if attrStr is missing value then
 		set theText to textOverride
@@ -116,17 +150,6 @@ on run argv
 		if theText is "" then error "clipboard has no text"
 		set theFont to current application's NSFont's fontWithName:"PingFang SC" |size|:fontSize
 		if theFont is missing value then set theFont to current application's NSFont's systemFontOfSize:fontSize
-		set ps to current application's NSMutableParagraphStyle's alloc()'s init()
-		ps's setLineSpacing:(fontSize * (lineMult - 1.0))
-		ps's setParagraphSpacing:paraSpacing
-		if alignName is "center" then
-			ps's setAlignment:1
-		else if alignName is "left" then
-			ps's setAlignment:0
-		else
-			ps's setAlignment:3
-		end if
-		if useIndent then ps's setFirstLineHeadIndent:(fontSize * 2.0)
 		set attrs to current application's NSDictionary's dictionaryWithObjects:{theFont, ps} forKeys:{(current application's NSFontAttributeName), (current application's NSParagraphStyleAttributeName)}
 		if useTitle then
 			set AppleScript's text item delimiters to linefeed
@@ -157,7 +180,7 @@ on run argv
 		set ts to current application's NSTextStorage's alloc()'s initWithAttributedString:remaining
 		set lm to current application's NSLayoutManager's alloc()'s init()
 		ts's addLayoutManager:lm
-		set tc to current application's NSTextContainer's alloc()'s initWithContainerSize:(current application's NSMakeSize(pageW, pageH))
+		set tc to current application's NSTextContainer's alloc()'s initWithContainerSize:(current application's NSMakeSize(pageW, contentH))
 		tc's setLineFragmentPadding:0.0
 		lm's addTextContainer:tc
 		set gr to lm's glyphRangeForTextContainer:tc
@@ -165,21 +188,22 @@ on run argv
 		set crList to lm's characterRangeForGlyphRange:gr actualGlyphRange:(reference)
 		set cr to item 1 of crList
 		set pageStr to remaining's attributedSubstringFromRange:cr
-		set tv to current application's NSTextView's alloc()'s initWithFrame:(current application's NSMakeRect(0, 0, pageW, pageH + footerH))
+		-- 整张纸大小的页面，文字按边距内缩渲染
+		set tv to current application's NSTextView's alloc()'s initWithFrame:(current application's NSMakeRect(0, 0, paperW, paperH))
 		tv's setDrawsBackground:false
-		tv's setTextContainerInset:(current application's NSMakeSize(0, 0))
+		tv's setTextContainerInset:(current application's NSMakeSize(margin, margin))
 		tv's textContainer()'s setLineFragmentPadding:0.0
-		tv's textContainer()'s setContainerSize:(current application's NSMakeSize(pageW, pageH))
+		tv's textContainer()'s setContainerSize:(current application's NSMakeSize(pageW, contentH))
 		tv's textStorage()'s setAttributedString:pageStr
 		if usePageNum then
 			set footer to current application's NSTextField's labelWithString:("第 " & i & " 页")
 			footer's setFont:(current application's NSFont's systemFontOfSize:9.0)
 			footer's setTextColor:(current application's NSColor's grayColor())
 			footer's setAlignment:1
-			footer's setFrame:(current application's NSMakeRect(0, pageH + 8.0, pageW, 14.0))
+			footer's setFrame:(current application's NSMakeRect(margin, paperH - margin - 22.0, pageW, 14.0))
 			tv's addSubview:footer
 		end if
-		set pageData to tv's dataWithPDFInsideRect:(current application's NSMakeRect(0, 0, pageW, pageH + footerH))
+		set pageData to tv's dataWithPDFInsideRect:(current application's NSMakeRect(0, 0, paperW, paperH))
 		set pageDoc to current application's PDFDocument's alloc()'s initWithData:pageData
 		if pageDoc is not missing value then
 			set pg to pageDoc's pageAtIndex:0
@@ -196,7 +220,7 @@ end run
 APPLESCRIPT_EOF
   then
     if [ -s "$DIR/clip.pdf" ]; then
-      lp "$DIR/clip.pdf" >/dev/null 2>&1 && DONE=1
+      lp -o fit-to-page "$DIR/clip.pdf" >/dev/null 2>&1 && DONE=1
     fi
   fi
 fi
