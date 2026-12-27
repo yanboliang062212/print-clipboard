@@ -21,9 +21,19 @@ let kSettingsKey = "pc_settings"
 let kDirectKey = "pc_direct"
 
 let fontSizes: [Int] = [10, 11, 12, 14, 16, 18, 20, 24]
-let lineMults: [Double] = [1.0, 1.25, 1.5, 1.75, 2.0]
-let paraSpacings: [Int] = [0, 4, 8, 12, 16]
-let margins: [Int] = [24, 48, 72]
+let lineMults: [Double] = [1.0, 1.15, 1.25, 1.5, 1.75, 2.0]
+let lineTitles: [String] = ["单倍 (1.0)", "1.15 倍", "1.25 倍", "1.5 倍", "1.75 倍", "2 倍"]
+let paraSpacings: [Int] = [0, 4, 8, 12, 16, 24]
+// 间距三档快捷预设：(行距倍数, 段间距 pt)
+let spacingPresets: [(Double, Int)] = [(1.15, 4), (1.5, 8), (2.0, 24)]
+let spacingPresetTitles: [String] = ["小（紧凑）", "中（标准）", "大（疏朗）", "自定义"]
+// 留白（页边距）预设；最后一项「自定义」不在这张表里
+let margins: [Int] = [18, 24, 36, 48, 60, 72, 96]
+let marginTitles: [String] = ["极窄 (18 pt)", "窄 (24 pt)", "偏窄 (36 pt)", "标准 (48 pt)",
+                             "偏宽 (60 pt)", "宽 (72 pt)", "很宽 (96 pt)", "自定义…"]
+let marginCustomIndex = margins.count
+let marginMin = 10
+let marginMax = 200
 let aligns: [String] = ["justify", "left", "center"]
 let papers: [String] = ["a4", "letter"]
 let aiStyles: [String] = ["format", "polish", "minutes", "typo"]
@@ -49,6 +59,17 @@ func doubleValue(_ v: Any?, _ def: Double) -> Double { (v as? NSNumber)?.doubleV
 func boolValue(_ v: Any?, _ def: Bool) -> Bool { (v as? NSNumber)?.boolValue ?? def }
 func stringValue(_ v: Any?, _ def: String) -> String { (v as? String) ?? def }
 
+// 找不到完全匹配时下拉框取最接近的一档
+func nearestIndex(_ values: [Double], _ v: Double) -> Int {
+    var best = 0
+    var bestDelta = Double.greatestFiniteMagnitude
+    for (i, x) in values.enumerated() {
+        let d = abs(x - v)
+        if d < bestDelta { bestDelta = d; best = i }
+    }
+    return best
+}
+
 func runPrintScript(_ settings: [String: Any]) {
     guard let script = Bundle.main.path(forResource: "print_clipboard", ofType: "zsh") else { return }
     let jsonPath = NSTemporaryDirectory() + "pc_settings_current.json"
@@ -65,9 +86,11 @@ func runPrintScript(_ settings: [String: Any]) {
 
 final class SettingsWindowController: NSWindowController {
     private var fontSizePopup: NSPopUpButton!
+    private var spacingPopup: NSPopUpButton!
     private var linePopup: NSPopUpButton!
     private var paraPopup: NSPopUpButton!
     private var marginPopup: NSPopUpButton!
+    private var marginField: NSTextField!
     private var alignPopup: NSPopUpButton!
     private var paperPopup: NSPopUpButton!
     private var indentCheck: NSButton!
@@ -81,7 +104,7 @@ final class SettingsWindowController: NSWindowController {
     private var aiStatusLabel: NSTextField!
 
     convenience init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 534),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 586),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "打印排版设置"
         window.center()
@@ -104,9 +127,27 @@ final class SettingsWindowController: NSWindowController {
     private func buildUI() {
         guard let content = window?.contentView else { return }
         fontSizePopup = popup(fontSizes.map { "\($0) pt" })
-        linePopup = popup(["单倍 (1.0)", "1.25 倍", "1.5 倍", "1.75 倍", "2 倍"])
+        spacingPopup = popup(spacingPresetTitles, width: 180)
+        linePopup = popup(lineTitles)
         paraPopup = popup(paraSpacings.map { $0 == 0 ? "无" : "\($0) pt" })
-        marginPopup = popup(["窄 (24 pt)", "标准 (48 pt)", "宽 (72 pt)"])
+        marginPopup = popup(marginTitles)
+
+        spacingPopup.target = self
+        spacingPopup.action = #selector(spacingPresetChanged)
+        linePopup.target = self
+        linePopup.action = #selector(spacingManualChanged)
+        paraPopup.target = self
+        paraPopup.action = #selector(spacingManualChanged)
+        marginPopup.target = self
+        marginPopup.action = #selector(marginChanged)
+
+        marginField = NSTextField()
+        marginField.translatesAutoresizingMaskIntoConstraints = false
+        marginField.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        marginField.alignment = .right
+        marginField.stringValue = "48"
+        marginField.toolTip = "自定义留白，范围 \(marginMin)–\(marginMax) pt（1 pt ≈ 0.35 毫米）"
+
         alignPopup = popup(["两端对齐", "左对齐", "居中"])
         paperPopup = popup(["A4", "Letter"])
         aiModelPopup = popup(["gpt-oss:20b", "qwen3-vl:8b"])
@@ -126,9 +167,10 @@ final class SettingsWindowController: NSWindowController {
 
         let rows: [[NSView]] = [
             [label("字号"), fontSizePopup],
+            [label("间距"), spacingPopup],
             [label("行距"), linePopup],
             [label("段间距"), paraPopup],
-            [label("页边距"), marginPopup],
+            [label("留白"), marginPopup, marginField],
             [label("对齐"), alignPopup],
             [label("纸张"), paperPopup],
             [label("AI 模型"), aiModelPopup],
@@ -158,14 +200,14 @@ final class SettingsWindowController: NSWindowController {
         buttons.spacing = 12
         buttons.translatesAutoresizingMaskIntoConstraints = false
 
-        let hint = label("设置会自动保存；勾选「以后直接打印」后快捷键不再弹窗。AI 整理约需 10–60 秒，完成后自动打印；失败则按原文打印。")
+        let hint = label("间距可选小/中/大，也可单独调行距与段间距；留白可选预设或自定义 pt（10–200）。设置自动保存；勾选「以后直接打印」后快捷键不再弹窗。AI 整理约需 10–60 秒，失败则按原文打印。")
         hint.font = NSFont.systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
-        hint.maximumNumberOfLines = 3
+        hint.maximumNumberOfLines = 4
         hint.lineBreakMode = .byWordWrapping
         hint.cell?.wraps = true
-        hint.preferredMaxLayoutWidth = 390
-        hint.widthAnchor.constraint(equalToConstant: 390).isActive = true
+        hint.preferredMaxLayoutWidth = 400
+        hint.widthAnchor.constraint(equalToConstant: 400).isActive = true
         hint.translatesAutoresizingMaskIntoConstraints = false
 
         let spacer = NSView()
@@ -197,9 +239,17 @@ final class SettingsWindowController: NSWindowController {
     func populate() {
         let s = loadSettings()
         fontSizePopup.selectItem(at: max(0, fontSizes.firstIndex(of: intValue(s["fontSize"], 12)) ?? 2))
-        linePopup.selectItem(at: max(0, lineMults.firstIndex(of: doubleValue(s["lineMult"], 1.5)) ?? 2))
+        linePopup.selectItem(at: nearestIndex(lineMults, doubleValue(s["lineMult"], 1.5)))
         paraPopup.selectItem(at: max(0, paraSpacings.firstIndex(of: intValue(s["paraSpacing"], 8)) ?? 2))
-        marginPopup.selectItem(at: max(0, margins.firstIndex(of: intValue(s["margin"], 48)) ?? 1))
+        let savedMargin = min(marginMax, max(marginMin, intValue(s["margin"], 48)))
+        if let idx = margins.firstIndex(of: savedMargin) {
+            marginPopup.selectItem(at: idx)
+        } else {
+            marginPopup.selectItem(at: marginCustomIndex)
+        }
+        marginField.stringValue = "\(savedMargin)"
+        marginField.isEnabled = marginPopup.indexOfSelectedItem == marginCustomIndex
+        syncSpacingPreset()
         alignPopup.selectItem(at: max(0, aligns.firstIndex(of: stringValue(s["align"], "justify")) ?? 0))
         paperPopup.selectItem(at: max(0, papers.firstIndex(of: stringValue(s["paper"], "a4")) ?? 0))
         indentCheck.state = boolValue(s["indent"], false) ? .on : .off
@@ -263,12 +313,55 @@ final class SettingsWindowController: NSWindowController {
         setAIStatus("已连接 Ollama · \(names.count) 个模型可用", ok: true)
     }
 
+    // 「间距」选小/中/大 → 同时设定行距与段间距
+    @objc private func spacingPresetChanged() {
+        let i = spacingPopup.indexOfSelectedItem
+        guard i >= 0, i < spacingPresets.count else { return }
+        let (lm, ps) = spacingPresets[i]
+        linePopup.selectItem(at: nearestIndex(lineMults, lm))
+        if let idx = paraSpacings.firstIndex(of: ps) { paraPopup.selectItem(at: idx) }
+    }
+
+    // 手动改行距/段间距 → 「间距」自动回到「自定义」或匹配的档位
+    @objc private func spacingManualChanged() {
+        syncSpacingPreset()
+    }
+
+    private func syncSpacingPreset() {
+        guard linePopup.indexOfSelectedItem >= 0, paraPopup.indexOfSelectedItem >= 0 else { return }
+        let lm = lineMults[min(linePopup.indexOfSelectedItem, lineMults.count - 1)]
+        let ps = paraSpacings[min(paraPopup.indexOfSelectedItem, paraSpacings.count - 1)]
+        if let i = spacingPresets.firstIndex(where: { abs($0.0 - lm) < 0.001 && $0.1 == ps }) {
+            spacingPopup.selectItem(at: i)
+        } else {
+            spacingPopup.selectItem(at: spacingPresetTitles.count - 1)
+        }
+    }
+
+    @objc private func marginChanged() {
+        marginField.isEnabled = marginPopup.indexOfSelectedItem == marginCustomIndex
+        if marginPopup.indexOfSelectedItem != marginCustomIndex {
+            marginField.stringValue = "\(margins[marginPopup.indexOfSelectedItem])"
+        } else {
+            window?.makeFirstResponder(marginField)
+        }
+    }
+
+    private func currentMargin() -> Int {
+        if marginPopup.indexOfSelectedItem != marginCustomIndex {
+            return margins[max(0, min(marginPopup.indexOfSelectedItem, margins.count - 1))]
+        }
+        let raw = marginField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let v = Int(raw) ?? 48
+        return min(marginMax, max(marginMin, v))
+    }
+
     private func currentSettings() -> [String: Any] {
         return [
-            "fontSize": fontSizes[fontSizePopup.indexOfSelectedItem],
-            "lineMult": lineMults[linePopup.indexOfSelectedItem],
-            "paraSpacing": paraSpacings[paraPopup.indexOfSelectedItem],
-            "margin": margins[marginPopup.indexOfSelectedItem],
+            "fontSize": fontSizes[max(0, min(fontSizePopup.indexOfSelectedItem, fontSizes.count - 1))],
+            "lineMult": lineMults[max(0, min(linePopup.indexOfSelectedItem, lineMults.count - 1))],
+            "paraSpacing": paraSpacings[max(0, min(paraPopup.indexOfSelectedItem, paraSpacings.count - 1))],
+            "margin": currentMargin(),
             "align": aligns[alignPopup.indexOfSelectedItem],
             "paper": papers[paperPopup.indexOfSelectedItem],
             "indent": indentCheck.state == .on,

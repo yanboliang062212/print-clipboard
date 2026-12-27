@@ -50,6 +50,14 @@ on run argv
 
 	if forcePlain then set useRich to false
 
+	-- 安全范围：留白 10–200 pt，行距 1.0–3.0，段间距 0–60 pt
+	if margin < 10.0 then set margin to 10.0
+	if margin > 200.0 then set margin to 200.0
+	if lineMult < 1.0 then set lineMult to 1.0
+	if lineMult > 3.0 then set lineMult to 3.0
+	if paraSpacing < 0.0 then set paraSpacing to 0.0
+	if paraSpacing > 60.0 then set paraSpacing to 60.0
+
 	-- 纸张与内容区
 	if paperName is "letter" then
 		set paperW to 612.0
