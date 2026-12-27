@@ -1,4 +1,21 @@
 import Cocoa
+import ServiceManagement
+
+// 登录项自注册（macOS 13+）：保证重启后服务常驻、快捷键不掉线
+func registerLoginItem() {
+    if #available(macOS 13.0, *) {
+        let svc = SMAppService.mainApp
+        if svc.status != .enabled {
+            try? svc.register()
+        }
+    }
+}
+
+func unregisterLoginItem() {
+    if #available(macOS 13.0, *) {
+        try? SMAppService.mainApp.unregister()
+    }
+}
 
 let kSettingsKey = "pc_settings"
 let kDirectKey = "pc_direct"
@@ -208,6 +225,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
+        registerLoginItem()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "printer.fill", accessibilityDescription: "打印剪贴板")
@@ -252,6 +270,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         showSettings()
         return true
     }
+}
+
+// 卸载辅助：--unregister-login 仅注销登录项后退出
+if CommandLine.arguments.contains("--unregister-login") {
+    unregisterLoginItem()
+    exit(0)
+}
+
+// 诊断辅助：--login-status 打印登录项注册状态后退出
+if CommandLine.arguments.contains("--login-status") {
+    if #available(macOS 13.0, *) {
+        let s = SMAppService.mainApp.status
+        print("login item status: \(s.rawValue) (0=未注册 1=已启用 2=需批准 3=未找到)")
+    }
+    exit(0)
 }
 
 let app = NSApplication.shared

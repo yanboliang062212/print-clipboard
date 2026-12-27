@@ -68,4 +68,14 @@ info = {
 run(["codesign", "--force", "--deep", "--sign", "-", str(APP)])
 run(["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", "-f", str(APP)])
 
+# 5. 启动一次 App：内部通过 SMAppService 自注册为登录项（重启后自动常驻），
+#    并调用 NSUpdateDynamicServices 刷新服务注册
+subprocess.run(["open", "-g", str(APP)], capture_output=True)
+
+# 6. 刷新服务注册缓存
+import time
+time.sleep(2)
+subprocess.run(["killall", "pbs"], capture_output=True)
+
 print("installed:", APP)
+print("登录项由 App 内 SMAppService 自注册（系统设置 → 通用 → 登录项 可见）")
