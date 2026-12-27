@@ -36,8 +36,8 @@ let marginMin = 10
 let marginMax = 200
 let aligns: [String] = ["justify", "left", "center"]
 let papers: [String] = ["a4", "letter"]
-let aiStyles: [String] = ["format", "polish", "minutes", "typo"]
-let aiStyleTitles: [String] = ["整理排版（加小标题/分段）", "精修润色（语句更通顺）", "会议纪要", "仅纠错与标点"]
+let aiStyles: [String] = ["layout", "format", "polish", "minutes", "typo"]
+let aiStyleTitles: [String] = ["仅调整格式（不改动任何文字）", "整理排版（加小标题/分段）", "精修润色（语句更通顺）", "会议纪要", "仅纠错与标点"]
 
 func defaultSettings() -> [String: Any] {
     return ["fontSize": 12, "lineMult": 1.5, "paraSpacing": 8, "margin": 48,
@@ -104,7 +104,7 @@ final class SettingsWindowController: NSWindowController {
     private var aiStatusLabel: NSTextField!
 
     convenience init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 586),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 604),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "打印排版设置"
         window.center()
@@ -200,10 +200,10 @@ final class SettingsWindowController: NSWindowController {
         buttons.spacing = 12
         buttons.translatesAutoresizingMaskIntoConstraints = false
 
-        let hint = label("间距可选小/中/大，也可单独调行距与段间距；留白可选预设或自定义 pt（10–200）。设置自动保存；勾选「以后直接打印」后快捷键不再弹窗。AI 整理约需 10–60 秒，失败则按原文打印。")
+        let hint = label("间距可选小/中/大，也可单独调行距与段间距；留白可选预设或自定义 pt（10–200）。设置自动保存；勾选「以后直接打印」后快捷键不再弹窗。AI 整理约需 10–60 秒，失败则按原文打印；选「仅调整格式」时若 AI 改动了任何文字或标点，会自动按原文打印。")
         hint.font = NSFont.systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
-        hint.maximumNumberOfLines = 4
+        hint.maximumNumberOfLines = 5
         hint.lineBreakMode = .byWordWrapping
         hint.cell?.wraps = true
         hint.preferredMaxLayoutWidth = 400

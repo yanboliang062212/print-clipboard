@@ -39,44 +39,60 @@ if not text or len(text) > 15000:
     sys.exit(1)
 
 PROMPTS = {
+    'layout': '你是中文排版助手。用户给你的文字内容一个字都不允许改动：禁止增删任何字词，禁止改错别字，禁止替换同义词，禁止添加或删除标题、编号、符号，禁止改动任何一个标点。你唯一被允许的操作是调整格式：重新断行与分段、在段落之间插入空行、删除多余的空行和空格、统一缩进。把被拆成多行的同一句话合并成一行，把过长的段落按语义拆成多个自然段。输出结果去掉所有空白后必须与原文逐字完全一致。只输出排版后的正文，不要任何解释、前言或结语。',
     'format': '你是中文排版助手。把用户给的原始文字整理成适合打印的规范文本：修正错别字和标点，合理分段，必要时添加小标题，标题下直接接原文内容，不要重复。严格保留原文的全部信息与含义，不得增删内容、不得改写观点。只输出整理后的正文，不要任何解释、前言或结语。',
     'polish': '你是中文文字编辑。润色用户给的文字：修正错别字、语病和标点，优化语句通顺度，保持原意与信息完整，合理分段。不得增删信息。只输出润色后的正文，不要任何解释、前言或结语。',
     'minutes': '你是会议纪要助手。把用户给的原始记录整理成规范的会议纪要：包含会议主题、讨论要点、决议事项、待办事项（如有）。只输出纪要正文，不要任何解释或结语。',
     'typo': '你是校对助手。只修正用户文字中的错别字、标点错误和明显语病，不改变句子结构，不增删任何内容，不添加标题。只输出校对后的正文，不要任何解释。',
 }
 sys_prompt = PROMPTS.get(style, PROMPTS['format'])
+# layout 模式：只允许格式变化，输出去掉空白后必须与原文逐字一致
+STRICT = (style == 'layout')
 
-payload = {
-    'model': model,
-    'stream': False,
-    'messages': [
+
+def norm(s):
+    return ''.join(ch for ch in s if not ch.isspace())
+
+
+def strip_fence(c):
+    if c.startswith('```'):
+        lines = c.split('\n')[1:]
+        if lines and lines[-1].strip() == '```':
+            lines = lines[:-1]
+        c = '\n'.join(lines).strip()
+    return c
+
+
+def call(messages):
+    payload = {'model': model, 'stream': False, 'messages': messages}
+    if model.startswith('gpt-oss'):
+        payload['reasoning_effort'] = 'low'
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(
+        'http://127.0.0.1:11434/api/chat',
+        data=json.dumps(payload).encode('utf-8'),
+        headers={'Content-Type': 'application/json'},
+    )
+    try:
+        with opener.open(req, timeout=300) as r:
+            data = json.loads(r.read().decode('utf-8'))
+    except Exception:
+        sys.exit(2)
+    return strip_fence(((data.get('message') or {}).get('content') or '').strip())
+
+
+content = call([
+    {'role': 'system', 'content': sys_prompt},
+    {'role': 'user', 'content': text},
+])
+if STRICT and norm(content) != norm(text):
+    # 模型改动了文字内容：带着更严厉的约束重试一次
+    content = call([
         {'role': 'system', 'content': sys_prompt},
-        {'role': 'user', 'content': text},
-    ],
-}
-if model.startswith('gpt-oss'):
-    payload['reasoning_effort'] = 'low'
-
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-req = urllib.request.Request(
-    'http://127.0.0.1:11434/api/chat',
-    data=json.dumps(payload).encode('utf-8'),
-    headers={'Content-Type': 'application/json'},
-)
-try:
-    with opener.open(req, timeout=300) as r:
-        data = json.loads(r.read().decode('utf-8'))
-except Exception:
-    sys.exit(2)
-
-content = ((data.get('message') or {}).get('content') or '').strip()
-# 去掉模型偶尔包裹的 Markdown 代码围栏
-if content.startswith('```'):
-    lines = content.split('\n')
-    lines = lines[1:]
-    if lines and lines[-1].strip() == '```':
-        lines = lines[:-1]
-    content = '\n'.join(lines).strip()
+        {'role': 'user', 'content': '注意：你上一次输出改动了文字内容。这次只允许调整换行、分段、空行与缩进，任何一个字和标点都不能增、删、改。原文如下：\n\n' + text},
+    ])
+    if norm(content) != norm(text):
+        sys.exit(4)  # 仍不一致 → 调用方按原文打印
 if not content:
     sys.exit(3)
 
@@ -423,9 +439,12 @@ print_file() { # $1=文件路径
     txt|md|markdown|log|csv|tsv|json|xml|yaml|yml|ini|cfg|conf|sh|zsh|bash|py|js|ts|swift|c|h|cpp|java|go|rs|rb|php|sql|srt|vtt)
       if [ "$AI_ON" -eq 1 ]; then
         notify "AI 正在整理 $(basename "$F")…"
-        if ai_format "$F" "$DIR/ai_out.txt"; then
+        AI_RC=0
+        ai_format "$F" "$DIR/ai_out.txt" || AI_RC=$?
+        if [ "$AI_RC" -eq 0 ]; then
           text_to_pdf "$DIR/file.pdf" "$(cat "$DIR/ai_out.txt")" "" "noRich"
         else
+          [ "$AI_RC" -eq 4 ] && notify "AI 改动了文字内容，已按原文打印"
           text_to_pdf "$DIR/file.pdf" "$(cat "$F")" ""
         fi
       else
@@ -542,11 +561,17 @@ if [ "$DONE" -eq 0 ]; then
     if [ -n "$PLAIN" ]; then
       notify "AI 正在整理文本，请稍候…"
       printf '%s' "$PLAIN" > "$DIR/ai_in.txt"
-      if ai_format "$DIR/ai_in.txt" "$DIR/ai_out.txt"; then
+      AI_RC=0
+      ai_format "$DIR/ai_in.txt" "$DIR/ai_out.txt" || AI_RC=$?
+      if [ "$AI_RC" -eq 0 ]; then
         text_to_pdf "$DIR/clip.pdf" "$(cat "$DIR/ai_out.txt")" "" "noRich"
         AI_USED=1
       else
-        notify "AI 整理失败，已按原文打印"
+        if [ "$AI_RC" -eq 4 ]; then
+          notify "AI 改动了文字内容，已按原文打印"
+        else
+          notify "AI 整理失败，已按原文打印"
+        fi
         text_to_pdf "$DIR/clip.pdf" "" ""
       fi
     else
